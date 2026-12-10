@@ -1,74 +1,151 @@
 # Microservizio: `mar-decision-engine`
 
-**Core Brain, Finite State Machine (FSM) & Active Perception**  
-*Parte dell'architettura a microservizi M.A.R. (Multi-legged Autonomous Robot)*
+**Cervello on-edge** del rover M.A.R.: fusione multi-sensore, world model, navigator settoriale e Safety FSM.  
+Pubblica i comandi di moto su MQTT; **non** parla direttamente con Arduino (ci pensa `mar-serial-bridge`).
+
+Specifica di sistema (payload, priorità FSM, timeout): [`../ARCHITECTURE.md`](../ARCHITECTURE.md) §7–§10 §13.
 
 ---
 
-## Ruolo nell'Architettura a Microservizi
+## Ruolo
 
-`mar-decision-engine` è il cervello decisionale autonomo del robot. Non accede direttamente all'hardware o alla fotocamera, ma agisce da **nodo di orchestrazione e fusione sensoriale di alto livello**:
-1. **Fusione Sensoriale Asincrona**:
-   - Ascolta i trigger perimetrali da `mar-lidar-service` (`mar/lidar/alert`).
-   - Ascolta le classi semantiche, la griglia spaziale 3D e gli alert dislivelli da `mar-vision-service` (`mar/vision/detections`, `mar/vision/ground_hazard`).
-   - Monitora la telemetria degli ultrasuoni e della batteria da `mar-serial-bridge` (`mar/hardware/telemetry`).
-   - Esegue la **fusione inerziale**: riceve i campioni grezzi da `mar/imu/raw`, applica il filtro di Kalman a quaternioni (`imu_filter.py`), calibra automaticamente i bias a robot fermo e pubblica roll/pitch/yaw su `mar/imu/telemetry`.
-2. **Macchina a Stati Finita (Safety FSM)**:
-   - `IDLE`: quadrupede in attesa con assetto eretto.
-   - `PATROL_FORWARD`: marcia autonoma in avanti con scansione di sicurezza attiva (`AVANTI` / `CMD:FORWARD`).
-   - `INSPECTING_OBJECT`: allerta ricevuta dal LiDAR; scatto della saccade per inquadrare l'oggetto e attendere la classificazione YOLO.
-   - `TERRAIN_HAZARD`: rilevamento di ostacoli bassi, scalini o buche a terra dalla griglia 3D (`STOP_TERRA`).
-   - `AVOIDANCE`: calcolo del percorso alternativo e manovra di svolta/schivamento verso il lato con maggiore clearance (`GIRA_DX` / `GIRA_SX`).
-   - `EMERGENCY_STOP`: arresto prioritario istantaneo per oggetti troppo vicini ($< 30\text{ cm}$) o comando operatore (`STOP`).
-3. **Emissione Comandi di Movimento**:
-   - Pubblica le direttive cinematiche su `mar/control/motion` destinate al microcontrollore.
+1. Aggrega LiDAR, vision, ultrasuoni, hardware e IMU in uno **Snapshot** (`world_model.py`).
+2. Classifica il rischio con **safety bands** condivise (**40 / 70 / 80 cm**) e stabilizzatore EMA/isteresi.
+3. Esegue la **FSM** (`fsm.py`) e sceglie manovre via `navigator.py`.
+4. Filtra l’assetto da `mar/imu/raw` (`imu_fusion.py`) e ripubblica `mar/imu/telemetry`.
+5. Espone salute del loop su `mar/decision/health`.
+
+Moduli presenti ma **non** importati da `main.py`: `attention_controller.py`, `imu_filter.py`.  
+La saccade / Active Perception runtime è implementata **nella FSM** (`INSPECTING_OBJECT`), non in `AttentionController`.
 
 ---
 
-## Interfacce e Topic MQTT
+## Stati FSM
 
-| Topic | Tipo | Formato Payload | Descrizione |
-| :--- | :--- | :--- | :--- |
-| `mar/lidar/alert` | In ingresso (Sub) | `{"theta": 35.0, "sector": "Front-DX", "dist_m": 0.85}` | Trigger LiDAR per attivare la saccade |
-| `mar/vision/detections` | In ingresso (Sub) | `{"count": 1, "objects": [...], "spatial_grid_3d": {...}}` | Ostacoli 3D e griglia spaziale a 9 zone |
-| `mar/vision/ground_hazard` | In ingresso (Sub) | `{"z_basso_cm": 35.0, "hazard": "TERRAIN_OR_LOW_OBSTACLE"}` | Notifica dislivello o scalino a terra |
-| `mar/hardware/telemetry` | In ingresso (Sub) | `{"ultrasonic": "28.5", "batt": "11.8"}` | Telemetria fisica da Arduino |
-| `mar/imu/raw` | In ingresso (Sub) | `{"timestamp": ..., "gyro": [...], "acc": [...], "gyro_scale": 131.0, "accel_scale": 16384.0}` | Campioni IMU grezzi da `mar-serial-bridge` |
-| `mar/imu/telemetry` | In uscita (Pub) | `{"timestamp": ..., "roll": 1.2, "pitch": -0.8, "yaw": 45.0}` | Assetto filtrato (Kalman) per dashboard, LoRa e FSM |
-| `mar/safety/estop` | In ingresso (Sub) | `{"reason": "OPERATOR"}` | Segnale di stop prioritario |
-| `mar/control/motion` | In uscita (Pub) | `{"cmd": "FORWARD", "param": "50", "reason": "PATROL"}` | Comando per `mar-serial-bridge` |
-| `mar/fsm/state` | In uscita (Pub) | `{"state": "PATROL_FORWARD", "active_command": "CMD:FORWARD,50"}` | Stato per la `mar-dashboard` |
+| Stato | Significato | Comandi tipici |
+| :--- | :--- | :--- |
+| `IDLE` | Fermo / non autonomo | `CMD:STOP` |
+| `PATROL_FORWARD` | Marcia autonoma | `CMD:FORWARD,{speed}` |
+| `INSPECTING_OBJECT` | Saccade verso alert LiDAR laterale | `CMD:TURN_*` poi `CMD:STOP` (~1.2 s) |
+| `AVOIDANCE` | Sterzata settore migliore | `CMD:TURN_L/R,{deg}` |
+| `ESCAPE` | Fronte bloccato / stuck | `CMD:BACKWARD,30` (max ~3 s) |
+| `TERRAIN_HAZARD` | Ostacolo basso stereo | `CMD:STOP_TERRA` |
+| `EMERGENCY_STOP` | Critico / tilt / TTC / E-STOP operatore | `CMD:STOP` |
+
+### Priorità (ordine concettuale)
+
+1. E-STOP operatore latched  
+2. Tilt oltre soglia (default 40°)  
+3. Non autonomo → IDLE  
+4. Fronte affidabile &lt; 40 cm (e laterali molto vicini)  
+5. TTC pericoloso (vz &lt; -25 cm/s, TTC &lt; 1.2 s, 2 tick)  
+6. Risk CRITICAL  
+7. Hold/exit da emergenza (eventuale escape)  
+8. Ground hazard (`z_basso` &lt; 40 cm)  
+9. Escape / avoidance in corso  
+10. Stuck navigator  
+11. HIGH / fronte &lt; 70 cm → avoidance o slow forward  
+12. Alert LiDAR laterale + cooldown 6 s → inspecting  
+13. Default patrol  
+
+Parametri hold: E-STOP 1.5 s, avoidance 1.2 s, escape 1.5 s (max 3 s), terrain 1.5 s.  
+Override manuale MQTT sopprime autonomia per `MAR_MANUAL_TIMEOUT_S` (default **3 s**).
 
 ---
 
-## Struttura del Repository
+## Safety bands
+
+Fonte: `safety_bands.py` (condivisa concettualmente con vision/UI).
+
+| Livello | Entra | Esce (isteresi) |
+| :--- | ---: | ---: |
+| CRITICAL | &lt; 40 cm | ≥ 52 cm |
+| HIGH | &lt; 70 cm | ≥ 85 cm |
+| MODERATE | &lt; 80 cm | ≥ 95 cm |
+| LOW | ≥ 80 cm | — |
+
+Risk model settoriale: pesi US 1.0, LiDAR 1.0, stereo 0.6 (stereo → 1.0 se `degraded`).  
+Soglie risk value: CRITICAL ≥0.85, HIGH ≥0.60, MODERATE ≥0.30.
+
+---
+
+## Topic MQTT
+
+### Subscribe
+
+| Topic | Uso |
+| :--- | :--- |
+| `mar/lidar/alert`, `telemetry`, `scan` | Settori, alert, fronte |
+| `mar/vision/detections`, `command`, `motion`, `ground_hazard` | Stereo / YOLO / hazard |
+| `mar/ultrasonic/range`, `mar/hardware/telemetry`, `mar/hardware/status` | US + link motion |
+| `mar/imu/raw` | Fusione assetto |
+| `mar/slam/pose` | Stuck / navigazione |
+| `mar/control/motion` | Rileva override manuale |
+| `mar/safety/estop`, `mar/safety/resume` | Latch operatore |
+| `mar/control/mode` | Sottoscritto; **nessun publisher in-tree** |
+
+### Publish
+
+| Topic | Contenuto |
+| :--- | :--- |
+| `mar/control/motion` | `{cmd, param, reason, state, source, timestamp}` |
+| `mar/fsm/state` | Stato + fusion snapshot + navigation (@ `MAR_STATE_HZ`, default 10) |
+| `mar/imu/telemetry` | roll/pitch/yaw filtrati |
+| `mar/decision/health` | Sensori / stato / calib (~1 Hz) |
+
+Forme JSON complete: [`../ARCHITECTURE.md` §7](../ARCHITECTURE.md).
+
+---
+
+## Variabili d’ambiente principali
+
+| Env | Default | Note |
+| :--- | :--- | :--- |
+| `MQTT_BROKER` / `MQTT_PORT` | localhost / 1883 | |
+| `MAR_DECISION_HZ` | 20 | Loop decisione |
+| `MAR_STATE_HZ` | 10 | Pub `mar/fsm/state` |
+| `MAR_CMD_REFRESH_S` | 0.5 | Re-publish comando attivo |
+| `MAR_MANUAL_TIMEOUT_S` | 3.0 | Soppressione auto dopo teleop |
+| `MAR_AUTONOMOUS` | 1 | |
+| `MAR_FORWARD_SPEED` / `MAR_SLOW_SPEED` | 50 / 25 | |
+| `IMU_CALIBRATION_SAMPLES` | 100 | |
+| `IMU_CALIBRATION_TIMEOUT_S` | 12 | |
+| `MAR_RISK_EMA_ALPHA` | 0.30 (FSM) | Stabilizzatore |
+
+---
+
+## Struttura
 
 ```text
 mar-decision-engine/
-├── README.md                  # Questo documento
-├── requirements.txt           # paho-mqtt, numpy
-├── fsm.py                     # Macchina a stati finita con regole deterministiche e multi-level safety
-├── imu_filter.py              # Filtro di Kalman a quaternioni (porting di IMUKalmanFilter.py)
-├── imu_fusion.py              # Calibrazione streaming + fusione IMU e pubblicazione assetto
-├── attention_controller.py    # Logica per puntamento attivo (Saccade) e motion-blur gating
-├── obstacle_avoidance.py      # Algoritmi di punteggio rischio e clearance ostacoli
-└── main.py                    # Demone del microservizio
+├── main.py
+├── world_model.py
+├── fsm.py
+├── navigator.py
+├── safety_bands.py
+├── risk_model.py
+├── imu_fusion.py
+├── attention_controller.py   # non cablato
+├── imu_filter.py             # non cablato
+├── requirements.txt
+├── Dockerfile
+└── README.md
 ```
 
 ---
 
-## Avvio del Microservizio
+## Avvio
 
-### 1. Installazione Dipendenze
 ```bash
 pip install -r requirements.txt
+MQTT_BROKER=localhost python main.py
 ```
 
-### 2. Esecuzione
-```bash
-# Avvio standard con broker locale
-python main.py
+Dipende dal broker e dai publisher sensori. Senza dati freschi la FSM resta in stati sicuri / idle; senza `motion_connected` non spinge manovre aggressive.
 
-# Con broker remoto
-MQTT_BROKER=192.168.1.50 python main.py
+### Verifica
+
+```bash
+mosquitto_sub -h localhost -t 'mar/fsm/state' -v
+mosquitto_sub -h localhost -t 'mar/control/motion' -v
 ```
