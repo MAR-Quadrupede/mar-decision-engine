@@ -18,6 +18,7 @@ quindi la FSM è deterministica e testabile iniettando `now`.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from enum import Enum, auto
@@ -178,12 +179,11 @@ class DecisionFSM:
 
         # 1) Inclinazione critica (IMU)
         roll = pitch = 0.0
-        if snap.imu:
-            try:
-                roll = float(snap.imu.get("roll", 0.0))
-                pitch = float(snap.imu.get("pitch", 0.0))
-            except (TypeError, ValueError):
-                roll = pitch = 0.0
+        try:
+            roll = float((snap.imu or {}).get("roll", math.nan))
+            pitch = float((snap.imu or {}).get("pitch", math.nan))
+        except (TypeError, ValueError):
+            roll = pitch = math.nan
         if abs(roll) > self.tilt_limit_deg or abs(pitch) > self.tilt_limit_deg:
             self.set_state(RobotState.EMERGENCY_STOP, f"Inclinazione critica roll={roll:.0f}° pitch={pitch:.0f}°", now)
             return "CMD:STOP", f"[STOP INCLINAZIONE] roll={roll:.1f}° pitch={pitch:.1f}°"
@@ -191,6 +191,23 @@ class DecisionFSM:
         if not self.autonomous:
             self.set_state(RobotState.IDLE, "Modalità manuale/idle", now)
             return "CMD:STOP", "[IDLE] Autonomia disattivata"
+
+        if not (math.isfinite(roll) and math.isfinite(pitch)) or (snap.imu or {}).get("calibrated") is not True:
+            self.set_state(RobotState.EMERGENCY_STOP, "Assetto non verificato", now)
+            return "CMD:STOP", "[STOP IMU] assetto assente, invalido o non calibrato"
+        if not snap.lidar_fresh or not snap.stereo_fresh or snap.lidar_front_cm is None or snap.front_reliable_cm is None:
+            self.set_state(RobotState.EMERGENCY_STOP, "Copertura percezione insufficiente", now)
+            return "CMD:STOP", "[STOP PERCEZIONE] LiDAR frontale o stereo senza dati freschi"
+        if snap.fov_blocked or snap.vision_safety_alarm or snap.stereo_front_cm is None:
+            self.set_state(RobotState.EMERGENCY_STOP, "Visione frontale non verificata", now)
+            return "CMD:STOP", "[STOP VISIONE] profondità frontale assente o allarme ottico"
+
+        if snap.ground_hazard:
+            self.set_state(RobotState.TERRAIN_HAZARD, "Pericolo terreno", now)
+            return "CMD:STOP_TERRA", f"[STOP TERRENO] Z_basso={snap.z_basso_cm:.0f}cm"
+        if snap.stereo_front_cm <= self.critical_distance_cm:
+            self.set_state(RobotState.EMERGENCY_STOP, "Ostacolo stereo frontale vicino", now)
+            return "CMD:STOP", f"[STOP STEREO] fronte {snap.stereo_front_cm:.0f}cm"
 
         # 2) Sensore AFFIDABILE (US / LiDAR) sotto soglia critica nel fronte → STOP immediato
         f = snap.sector_risks.get("Fronte")
@@ -226,7 +243,7 @@ class DecisionFSM:
         # 4b) Attuatori assenti: le soglie di sicurezza sopra restano valide, ma non si
         #     comanda marcia, fuga o sterzata. Quando l'Arduino arriva si riparte da pattuglia,
         #     non da una manovra rimasta a metà.
-        if snap.motion_connected is False:
+        if snap.motion_connected is not True:
             if self.state == RobotState.EMERGENCY_STOP:
                 return "CMD:STOP", "[ATTESA ATTUATORI] stop di sicurezza, motion assente"
             if self.state not in (RobotState.PATROL_FORWARD, RobotState.IDLE):
@@ -256,9 +273,6 @@ class DecisionFSM:
                 return "CMD:STOP", f"[ATTESA VIA LIBERA] {why}"
 
         # 6) Dislivello / ostacolo a terra
-        if snap.ground_hazard and snap.z_basso_cm < self.ground_hazard_cm:
-            self.set_state(RobotState.TERRAIN_HAZARD, f"Ostacolo a terra Z_basso={snap.z_basso_cm:.0f}cm", now)
-            return "CMD:STOP_TERRA", f"[OSTACOLO A TERRA] Z_basso={snap.z_basso_cm:.0f}cm"
         if self.state == RobotState.TERRAIN_HAZARD:
             t = now - self.state_enter_time
             if t < self.MIN_HOLD_TERRAIN_S or snap.ground_hazard or snap.z_basso_cm < self.ground_hazard_cm + 8.0:
@@ -268,8 +282,8 @@ class DecisionFSM:
         # 7) ESCAPE in corso (retromarcia) → poi scegli una nuova direzione
         if self.state == RobotState.ESCAPE:
             t = now - self.state_enter_time
-            rear_cm = snap.sector_dist("Retro", default=999.0)
-            if rear_cm < self.critical_distance_cm + 10.0:
+            rear_cm = snap.sector_dist("Retro", default=0.0)
+            if not self.navigator.escape_possible(snap) or rear_cm < self.critical_distance_cm + 10.0:
                 self.set_state(RobotState.EMERGENCY_STOP, f"Retro bloccato ({rear_cm:.0f}cm)", now)
                 return "CMD:STOP", f"[STOP RETRO] {rear_cm:.0f}cm"
             if t < self.MIN_HOLD_ESCAPE_S or (t < self.MAX_ESCAPE_S and front_cm < self.EXIT_AVOIDANCE_CM):

@@ -19,6 +19,7 @@ Sorgenti:
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -42,17 +43,17 @@ FRESH_IMU_S = 1.0
 FRESH_POSE_S = 2.0
 
 
-def _to_cm(v: Any) -> Optional[float]:
-    """Accetta metri (< 15) o centimetri; None se non numerico/invalid."""
+def _to_cm(v: Any, *, meters: bool = False) -> Optional[float]:
+    """Convert explicit publisher units; never infer units from magnitude."""
     if v is None:
         return None
     try:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    if f != f or f <= 0:
+    if not math.isfinite(f) or f <= 0:
         return None
-    return f * 100.0 if f < 15.0 else f
+    return f * 100.0 if meters else f
 
 
 @dataclass
@@ -187,9 +188,9 @@ class WorldModel:
                 cell = grid.get(f"{row}_{col}")
                 if isinstance(cell, (list, tuple)) and len(cell) >= 3:
                     z = _to_cm(cell[2])
-                    if z is not None and 20.0 < z < 450.0:
+                    if z is not None and 20.0 < z < 550.0:
                         vals.append(z)
-            if col == "Centro" and tgt is not None and tgt < 450.0:
+            if col == "Centro" and tgt is not None and tgt < 550.0:
                 vals.append(tgt)
             # 999 = "nulla in vista" così la mediana può anche liberare il settore
             self._stereo_hist[col].append(min(vals) if vals else 999.0)
@@ -199,8 +200,9 @@ class WorldModel:
         if not h:
             return None
         vals = sorted(h)
-        med = vals[len(vals) // 2]
-        return med if med < 450.0 else None
+        # A nearby return must not wait behind older clear frames; clearing stays filtered.
+        nearest = min(h[-1], vals[len(vals) // 2]) if h[-1] < 550.0 else None
+        return nearest
 
     # ------------------------------------------------------------------ ingest
     def ingest(self, topic: str, data: Dict[str, Any], now: Optional[float] = None) -> bool:
@@ -209,19 +211,35 @@ class WorldModel:
         if not isinstance(data, dict):
             return False
 
+        if topic.startswith(("mar/lidar/", "mar/vision/", "mar/imu/")) or topic == "mar/hardware/status":
+            try:
+                sample_ts = float(data["timestamp"])
+            except (KeyError, ValueError, TypeError):
+                return False
+            if not math.isfinite(sample_ts) or not -0.1 <= now - sample_ts <= 1.0:
+                return False
+            now = min(now, sample_ts)
+
+        if topic in ("mar/lidar/alert", "mar/lidar/telemetry", "mar/lidar/scan"):
+            if now < self.lidar_ts:
+                return False
+            if data.get("simulated") is not False:
+                self.lidar = None
+                self.lidar_ts = now
+                return False
+
         if topic in ("mar/lidar/alert", "mar/lidar/telemetry"):
-            if self.lidar is None:
-                self.lidar = {}
-            self.lidar.update(data)
+            self.lidar = dict(data)
             self.lidar_ts = now
             return True
 
         if topic == "mar/lidar/scan":
             if self.lidar is None:
                 self.lidar = {}
+            same_scan = now == self.lidar_ts
             for k in ("sector_mins", "sector_mins_en", "front_distance_m", "point_count", "slam"):
-                if k in data:
-                    self.lidar[k] = data[k]
+                if k in data or not same_scan:
+                    self.lidar[k] = data.get(k)
             self.lidar_ts = now
             if isinstance(data.get("slam"), dict) and self.pose is None:
                 self.pose = {"x_m": data["slam"].get("x_m"), "y_m": data["slam"].get("y_m"),
@@ -265,9 +283,15 @@ class WorldModel:
             return False
 
         if topic == "mar/vision/detections":
+            if now <= self.vision_ts and self.vision is not None:
+                return False
+            if self.vision is None or now - self.vision_ts > FRESH_VISION_S or data.get("depth_trustworthy") is not True:
+                for history in self._stereo_hist.values():
+                    history.clear()
             self.vision = data
             self.vision_ts = now
-            self._push_stereo_columns(data)
+            if data.get("depth_trustworthy") is True:
+                self._push_stereo_columns(data)
             if isinstance(data.get("objects"), list):
                 self.objects = data["objects"]
                 self.objects_ts = now
@@ -295,8 +319,8 @@ class WorldModel:
             return True
 
         if topic == "mar/hardware/status":
-            if "motion_connected" in data:
-                self.motion_connected = bool(data.get("motion_connected"))
+            if "motion_connected" in data and now > self.motion_link_ts:
+                self.motion_connected = data.get("motion_connected") is True
                 self.motion_link_ts = now
             return False
 
@@ -339,12 +363,14 @@ class WorldModel:
             if not mins and self.lidar.get("sector_mins_en"):
                 mins = {SECTOR_EN_TO_IT.get(k, k): v for k, v in self.lidar["sector_mins_en"].items()}
             for s in SECTORS:
-                cm = _to_cm(mins.get(s))
+                cm = _to_cm(mins.get(s), meters=True)
                 if cm is not None:
                     lidar_sectors[s] = cm
-            lidar_front_cm = _to_cm(self.lidar.get("front_distance_m"))
+            lidar_front_cm = _to_cm(self.lidar.get("front_distance_m"), meters=True)
             if lidar_front_cm is None:
                 lidar_front_cm = lidar_sectors.get("Fronte")
+            if lidar_front_cm is not None:
+                lidar_sectors["Fronte"] = min(lidar_front_cm, lidar_sectors.get("Fronte", lidar_front_cm))
             try:
                 point_count = int(self.lidar.get("point_count") or 0)
             except (TypeError, ValueError):

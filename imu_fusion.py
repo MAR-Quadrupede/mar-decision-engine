@@ -55,21 +55,18 @@ class IMUFusion:
             self._acc_sum += acc
             self._valid_samples += 1
 
-        finished = self._samples_seen >= self.calibration_samples
+        finished = self._valid_samples >= self.calibration_samples
         timed_out = time.time() >= self._calibration_deadline
 
-        if finished or timed_out:
-            if self._valid_samples > 0:
-                self.filter.gyro_offset = self._gyro_sum / self._valid_samples
-                self.filter.accel_offset = self._acc_sum / self._valid_samples
-                self.filter.accel_offset[2] -= self.filter.GRAVITY
-                print(f"  ✓ [IMU] Calibrazione completata su {self._valid_samples} campioni validi "
-                      f"(gyro_off={np.round(self.filter.gyro_offset, 4)}, "
-                      f"acc_off={np.round(self.filter.accel_offset, 3)})")
-            else:
-                print("  ⚠️ [IMU] Nessun campione stazionario: calibrazione con offset a zero "
-                      "(tieni il robot fermo all'avvio per una stima precisa).")
+        if finished:
+            self.filter.gyro_offset = self._gyro_sum / self._valid_samples
+            self.filter.accel_offset = self._acc_sum / self._valid_samples
+            self.filter.accel_offset[2] -= self.filter.GRAVITY
             self.calibrated = True
+            print(f"  ✓ [IMU] Calibrazione completata su {self._valid_samples} campioni validi")
+        elif timed_out:
+            print("  ⚠️ [IMU] Calibrazione in attesa: tenere il rover fermo e in piano")
+            self._calibration_deadline = time.time() + max(1.0, self.calibration_timeout_s)
 
     # ----------------------------------------------------------------- stream
     def feed(self, payload: Dict) -> Optional[Dict]:
@@ -90,7 +87,13 @@ class IMUFusion:
         except (TypeError, ValueError):
             return None
 
+        if not (np.isfinite(gyro_raw).all() and np.isfinite(acc_raw).all() and
+                np.isfinite([gyro_scale, accel_scale, sample_ts]).all() and
+                gyro_scale > 0 and accel_scale > 0 and abs(time.time() - sample_ts) <= 1.0):
+            return None
         with self._lock:
+            if self._last_sample_ts is not None and sample_ts <= self._last_sample_ts:
+                return None
             self.filter.GYRO_SCALE = gyro_scale
             self.filter.ACCEL_SCALE = accel_scale
 

@@ -106,7 +106,7 @@ class Navigator:
             if not allow_rear and s in ("Retro", "Retro-DX", "Retro-SX"):
                 scores[s] = 0.0
                 continue
-            d = snap.sector_dist(s, default=MAX_CLEAR_CM)  # settore senza dati = sconosciuto ma aperto
+            d = snap.sector_dist(s, default=0.0)  # senza misura non autorizzare il settore
             r = snap.sector_risk(s)
             if d < MIN_PASSABLE_CM or r >= RISK_HIGH:
                 scores[s] = 0.0
@@ -195,5 +195,6 @@ class Navigator:
         return moved < STUCK_MIN_DISPLACEMENT_M
 
     def escape_possible(self, snap) -> bool:
-        return snap.sector_dist("Retro", default=MAX_CLEAR_CM) > MIN_PASSABLE_CM and \
-            snap.sector_risk("Retro") < RISK_MODERATE + 0.3
+        return all(snap.sector_dist(s, default=0.0) > MIN_PASSABLE_CM and
+                   snap.sector_risk(s) < RISK_MODERATE + 0.3
+                   for s in ("Retro", "Retro-SX", "Retro-DX"))

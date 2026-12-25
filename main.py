@@ -35,7 +35,7 @@ IMU_CALIBRATION_SAMPLES = int(os.getenv("IMU_CALIBRATION_SAMPLES", "100"))
 IMU_CALIBRATION_TIMEOUT_S = float(os.getenv("IMU_CALIBRATION_TIMEOUT_S", "12"))
 FORWARD_SPEED = int(os.getenv("MAR_FORWARD_SPEED", "50"))
 SLOW_SPEED = int(os.getenv("MAR_SLOW_SPEED", "25"))
-AUTONOMOUS_AT_BOOT = os.getenv("MAR_AUTONOMOUS", "1").strip().lower() in ("1", "true", "yes", "on")
+AUTONOMOUS_AT_BOOT = os.getenv("MAR_AUTONOMOUS", "0").strip().lower() in ("1", "true", "yes", "on")
 LOOP_HZ = float(os.getenv("MAR_DECISION_HZ", "20"))
 STATE_PUBLISH_HZ = float(os.getenv("MAR_STATE_HZ", "10"))
 CMD_REFRESH_S = float(os.getenv("MAR_CMD_REFRESH_S", "0.5"))   # ri-invio periodico del comando attivo
@@ -106,6 +106,8 @@ def on_mqtt_message(client, userdata, msg):
         decision_trigger.set()
         return
     if topic == "mar/control/mode":
+        if getattr(msg, "retain", False):
+            return  # A previous AUTO request must not arm a rebooted engine.
         mode = str(data.get("mode", "")).upper()
         with state_lock:
             if mode in ("AUTO", "AUTONOMOUS"):
@@ -198,7 +200,7 @@ def main():
         fused_imu = imu_fusion.latest(max_age_s=1.0)
         with state_lock:
             if fused_imu is not None:
-                world.set_imu(fused_imu, now)
+                world.set_imu(fused_imu, min(now, fused_imu["sample_timestamp"]))
             snap = world.snapshot(now)
             cmd, reason = fsm.update(snap)
             decision = dict(fsm.last_decision)
