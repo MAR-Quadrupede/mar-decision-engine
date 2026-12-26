@@ -100,6 +100,8 @@ def on_mqtt_message(client, userdata, msg):
         decision_trigger.set()
         return
     if topic == "mar/safety/resume":
+        if getattr(msg, "retain", False):
+            return  # Non riarmare da un messaggio storico.
         print(f"✅ [RESUME] {data}")
         with state_lock:
             fsm.clear_operator_estop(f"Resume da {data.get('source', 'operatore')}")
@@ -121,7 +123,8 @@ def on_mqtt_message(client, userdata, msg):
         src = str(data.get("source", "")).upper()
         state = str(data.get("state", "")).upper()
         if src in ("WEBSOCKET", "LORA_RADIO") or state == "MANUAL":
-            last_manual_cmd_ts = now
+            with state_lock:
+                last_manual_cmd_ts = now
         return
 
     with state_lock:
@@ -142,6 +145,16 @@ def _publish(topic: str, payload: dict, qos: int = 0):
             mqtt_client.publish(topic, json.dumps(payload, separators=(",", ":")), qos=qos)
         except Exception as e:  # pragma: no cover
             print(f"[MQTT] publish {topic} fallita: {e}")
+
+
+def should_publish_motion(cmd: str, state: RobotState, manual_recent: bool, changed: bool = False) -> bool:
+    """Decide whether the decision engine should publish on mar/control/motion."""
+    if not manual_recent:
+        return True
+    if not cmd.startswith("CMD:STOP"):
+        return False
+    # Active safety halts override teleop; passive IDLE only stops once on transition.
+    return state in (RobotState.EMERGENCY_STOP, RobotState.TERRAIN_HAZARD) or changed
 
 
 def _cmd_to_dict(cmd: str, reason: str) -> dict:
@@ -203,15 +216,16 @@ def main():
                 world.set_imu(fused_imu, min(now, fused_imu["sample_timestamp"]))
             snap = world.snapshot(now)
             cmd, reason = fsm.update(snap)
+            fsm_state = fsm.state
             decision = dict(fsm.last_decision)
+            manual_recent = (now - last_manual_cmd_ts) < MANUAL_TIMEOUT_S
 
-        manual_recent = (now - last_manual_cmd_ts) < MANUAL_TIMEOUT_S
-        safety_cmd = cmd.startswith("CMD:STOP")
         # In teleoperazione recente l'autonomia non muove il robot, ma gli STOP di sicurezza passano sempre
-        if cmd != last_cmd or (now - last_cmd_ts) >= CMD_REFRESH_S:
-            if cmd != last_cmd:
+        changed = cmd != last_cmd
+        if changed or (now - last_cmd_ts) >= CMD_REFRESH_S:
+            if changed:
                 print(f"🤖 [DECISION] {cmd} | {reason}")
-            if not manual_recent or safety_cmd:
+            if should_publish_motion(cmd, fsm_state, manual_recent, changed=changed):
                 _publish("mar/control/motion", _cmd_to_dict(cmd, reason))
             last_cmd = cmd
             last_cmd_ts = now

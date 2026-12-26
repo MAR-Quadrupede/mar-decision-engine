@@ -3,7 +3,8 @@ import unittest
 
 from imu_fusion import IMUFusion
 
-from fsm import DecisionFSM
+from fsm import DecisionFSM, RobotState
+from main import should_publish_motion
 from navigator import Navigator
 from world_model import WorldModel
 
@@ -39,6 +40,26 @@ class PerceptionSafetyTest(unittest.TestCase):
         self.ingest('vision/detections', depth_trustworthy=True, target_dist_cm=210)
         self.ingest('hardware/status', motion_connected=True)
         self.world.set_imu(dict(roll=0, pitch=0, calibrated=True), self.now)
+
+    def test_operator_rearm_requires_separate_auto_request(self):
+        self.ready()
+        self.fsm.trigger_operator_estop()
+        self.fsm.set_autonomous(True)
+        self.assertEqual(self.command(), 'CMD:STOP')
+        self.fsm.clear_operator_estop()
+        self.assertFalse(self.fsm.operator_estop)
+        self.assertFalse(self.fsm.autonomous)
+        for _ in range(3):
+            self.now += .1
+            self.assertEqual(self.command(), 'CMD:STOP')
+            self.assertEqual(self.fsm.state.name, 'IDLE')
+        self.fsm.set_autonomous(True)
+        self.assertTrue(self.fsm.autonomous)
+
+    def test_resume_without_operator_latch_preserves_safety_stop(self):
+        self.assertEqual(self.command(), 'CMD:STOP')
+        self.fsm.clear_operator_estop()
+        self.assertEqual(self.fsm.state.name, 'EMERGENCY_STOP')
 
     def test_cold_start(self):
         self.assertEqual(self.command(), 'CMD:STOP')
@@ -85,3 +106,11 @@ class PerceptionSafetyTest(unittest.TestCase):
         self.now += .1
         self.ingest('vision/detections', depth_trustworthy=True, target_dist_cm=30)
         self.assertEqual(self.command(), 'CMD:STOP')
+
+    def test_manual_teleop_not_overwritten_by_idle_refresh(self):
+        self.assertFalse(should_publish_motion('CMD:STOP', RobotState.IDLE, True, changed=False))
+        self.assertTrue(should_publish_motion('CMD:STOP', RobotState.IDLE, True, changed=True))
+        self.assertTrue(should_publish_motion('CMD:STOP', RobotState.IDLE, False, changed=False))
+        self.assertTrue(should_publish_motion('CMD:STOP', RobotState.EMERGENCY_STOP, True, changed=False))
+        self.assertTrue(should_publish_motion('CMD:STOP_TERRA', RobotState.TERRAIN_HAZARD, True, changed=False))
+        self.assertFalse(should_publish_motion('CMD:FORWARD,50', RobotState.PATROL_FORWARD, True, changed=True))

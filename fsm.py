@@ -106,14 +106,19 @@ class DecisionFSM:
 
     def trigger_operator_estop(self, reason: str = "E-Stop operatore"):
         self.operator_estop = True
+        self.autonomous = False
         self.set_state(RobotState.EMERGENCY_STOP, reason)
 
-    def clear_operator_estop(self, reason: str = "Resume operatore"):
+    def clear_operator_estop(self, reason: str = "Riarmo operatore"):
+        if not self.operator_estop:
+            return
+        self.autonomous = False
         self.operator_estop = False
-        if self.state == RobotState.EMERGENCY_STOP:
-            self.set_state(RobotState.PATROL_FORWARD if self.autonomous else RobotState.IDLE, reason)
+        self.set_state(RobotState.IDLE, reason)
 
     def set_autonomous(self, enabled: bool, reason: str = ""):
+        if enabled and self.operator_estop:
+            return  # Non accodare richieste AUTO durante l'arresto.
         self.autonomous = bool(enabled)
         if not enabled and self.state not in (RobotState.EMERGENCY_STOP,):
             self.set_state(RobotState.IDLE, reason or "Autonomia disattivata")
